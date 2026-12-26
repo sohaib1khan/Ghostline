@@ -717,7 +717,7 @@ export default function ContentPage() {
         <h2 className="text-lg font-semibold tracking-tight">Upload lessons</h2>
         <p className="mt-2 max-w-2xl text-sm text-muted">
           Download a lesson, expand the YAML with AI, then upload it here. Matching titles are
-          updated. New titles are added.
+          updated. New titles are added. Each module title in the file must be unique.
         </p>
         {active ? (
           <p className="mt-3 text-sm">

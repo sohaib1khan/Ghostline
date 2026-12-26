@@ -350,13 +350,20 @@ async def _import_one(
     actor_id,
     mode: str,
 ) -> tuple[dict[str, int], uuid.UUID]:
-    track = await session.scalar(select(Track).where(Track.slug == parsed.slug))
+    track = await session.scalar(
+        select(Track)
+        .where(Track.slug == parsed.slug)
+        .options(
+            selectinload(Track.modules).selectinload(Module.lessons).selectinload(Lesson.exercises)
+        )
+        .execution_options(populate_existing=True)
+    )
     if track is None:
         raise ContentError(404, f"Track {parsed.slug} not found")
     if mode == "replace":
         changes = await _replace_track(session, track, parsed, actor_id)
     else:
-        changes = await _extend_track(session, parsed, actor_id)
+        changes = await _extend_track(session, track, parsed, actor_id)
     return changes, track.id
 
 
@@ -374,7 +381,9 @@ async def _replace_track(
     _require_unique(parsed.modules, "modules")
     _apply_track_text(track, parsed)
     changes = _blank_changes()
-    existing_modules = _by_title(list(track.modules), "modules")
+    # Replace keeps the first row when the track already has duplicate titles,
+    # then deletes the extras with the other rows missing from the file.
+    existing_modules = _by_title(list(track.modules), "modules", duplicates="keep_first")
     keep_module_ids: set[uuid.UUID] = set()
     for module_index, module in enumerate(parsed.modules, start=1):
         _require_unique(module.lessons, "lessons")
@@ -398,7 +407,7 @@ async def _replace_track(
                 module_row.position = module_index
                 changes["updated_modules"] += 1
         keep_module_ids.add(module_row.id)
-        lessons = _by_title(lesson_rows, "lessons")
+        lessons = _by_title(lesson_rows, "lessons", duplicates="keep_first")
         keep_lesson_ids: set[uuid.UUID] = set()
         for lesson_index, lesson in enumerate(module.lessons, start=1):
             lesson_title = lesson.title.strip()
@@ -416,9 +425,7 @@ async def _replace_track(
                     lesson_row.position = lesson_index
                     changes["updated_lessons"] += 1
             keep_lesson_ids.add(lesson_row.id)
-            added, updated = await _sync_exercises(
-                session, lesson_row, lesson, existing_exercises
-            )
+            added, updated = await _sync_exercises(session, lesson_row, lesson, existing_exercises)
             changes["added_exercises"] += added
             changes["updated_exercises"] += updated
             # Drop exercises whose order is no longer in the file.
@@ -426,7 +433,7 @@ async def _replace_track(
                 (exercise.order if exercise.order is not None else index)
                 for index, exercise in enumerate(lesson.exercises, start=1)
             }
-            for row in list(lesson_row.exercises):
+            for row in existing_exercises:
                 if row.position not in wanted:
                     await session.delete(row)
         for lesson_row in lesson_rows:
@@ -441,10 +448,10 @@ async def _replace_track(
 
 async def _extend_track(
     session: AsyncSession,
+    track: Track,
     parsed: ImportedTrack,
     actor_id,
 ) -> dict[str, int]:
-    track = await _track(session, parsed.slug)
     _require_unique(parsed.modules, "modules")
     _apply_track_text(track, parsed)
     changes = _blank_changes()
@@ -499,19 +506,25 @@ def _apply_track_text(track: Track, parsed: ImportedTrack) -> None:
 
 
 def _require_unique(items, kind: str) -> None:
-    seen: set[str] = set()
-    for item in items:
+    seen: dict[str, int] = {}
+    for index, item in enumerate(items, start=1):
         title = item.title.strip()
         if title in seen:
-            raise ContentError(400, f"The file has two {kind} named {title}.")
-        seen.add(title)
+            raise ContentError(
+                400,
+                f"The file has two {kind} named {title} "
+                f"(#{seen[title]} and #{index}). Rename one, then upload again.",
+            )
+        seen[title] = index
 
 
-def _by_title(rows, kind: str) -> dict:
+def _by_title(rows, kind: str, *, duplicates: str = "error") -> dict:
     found = {}
     for row in rows:
         title = row.title.strip()
         if title in found:
+            if duplicates == "keep_first":
+                continue
             raise ContentError(
                 400,
                 f"Two {kind} are both named {title}. Rename one before importing.",
@@ -677,6 +690,7 @@ async def _track(session: AsyncSession, slug: str) -> Track:
         .options(
             selectinload(Track.modules).selectinload(Module.lessons).selectinload(Lesson.exercises)
         )
+        .execution_options(populate_existing=True)
     )
     if track is None:
         raise ContentError(404, "Track not found")

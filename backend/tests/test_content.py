@@ -9,7 +9,8 @@ import yaml
 from app.db import get_sessionmaker
 from app.main import app
 from app.models.audit import AuditLog
-from app.models.content import Exercise, Lesson
+from app.models.content import Exercise, Lesson, Module
+from app.models.track import Track
 from app.services.seed import seed_starter_content
 from app.services.setup import ensure_setup_token
 from app.services.tracks import ensure_tracks
@@ -95,8 +96,8 @@ async def test_seed_is_idempotent(database) -> None:
         demos = await session.scalar(
             select(func.count()).select_from(Lesson).where(Lesson.is_demo.is_(True))
         )
-    assert count == 67
-    assert demos == 5
+    assert count == 281
+    assert demos == 7
 
 
 async def test_admin_builds_publishes_and_previews(database) -> None:
@@ -246,7 +247,7 @@ async def test_export_import_round_trip(database) -> None:
         assert preview.status_code == 200
         assert preview.json()["dry_run"] is True
         assert preview.json()["mode"] == "extend"
-        assert preview.json()["lessons"] == 6
+        assert preview.json()["lessons"] == 8
         assert preview.json()["added_lessons"] == 0
         applied = await request(
             admin,
@@ -364,7 +365,7 @@ async def test_upload_extends_then_replace_is_explicit(database) -> None:
             if item["title"] == "Added by file"
         )
         assert added_lesson["summary"] == "Edited in the file."
-        assert len(_titles(current.json(), "sql")) == 43
+        assert len(_titles(current.json(), "sql")) == 45
 
         replaced = await request(
             admin,
@@ -375,4 +376,51 @@ async def test_upload_extends_then_replace_is_explicit(database) -> None:
         assert replaced.status_code == 200
         after = await request(admin, "GET", "/api/admin/content/tree")
         assert _titles(after.json(), "bash") == ["Added by file"]
-        assert len(_titles(after.json(), "sql")) == 43
+        assert len(_titles(after.json(), "sql")) == 45
+
+
+async def test_replace_import_loads_existing_track_and_drops_duplicate_titles(database) -> None:
+    async with get_sessionmaker()() as session:
+        await seed_starter_content(session)
+        track = await session.scalar(select(Track).where(Track.slug == "bash"))
+        assert track is not None
+        session.add(
+            Module(
+                track_id=track.id,
+                title="From a file",
+                description="First copy.",
+                position=90,
+                status="published",
+            )
+        )
+        session.add(
+            Module(
+                track_id=track.id,
+                title="From a file",
+                description="Second copy.",
+                position=91,
+                status="published",
+            )
+        )
+        await session.commit()
+    async with api_client() as admin:
+        await create_admin(admin)
+        replaced = await request(
+            admin,
+            "POST",
+            "/api/admin/import",
+            {"document": EXTRA, "dry_run": False, "mode": "replace", "publish": True},
+        )
+        assert replaced.status_code == 200, replaced.text
+        after = await request(admin, "GET", "/api/admin/content/tree")
+        bash = next(track for track in after.json()["tracks"] if track["slug"] == "bash")
+        assert [module["title"] for module in bash["modules"]] == ["From a file"]
+        assert _titles(after.json(), "bash") == ["Added by file"]
+    async with get_sessionmaker()() as session:
+        copies = await session.scalar(
+            select(func.count())
+            .select_from(Module)
+            .join(Track, Track.id == Module.track_id)
+            .where(Track.slug == "bash", Module.title == "From a file")
+        )
+        assert copies == 1
